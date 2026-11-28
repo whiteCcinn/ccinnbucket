@@ -11,8 +11,14 @@ import StorageKit
 @Observable
 final class BrowserModel {
     enum Mode: Equatable {
+        /// The current folder's files and subfolders.
         case objects
+        /// Every object below the current folder at any depth, as one flat list (newest first by default).
+        case allFiles
         case versions
+
+        /// What a listing in this mode covers (Versions lists a folder too).
+        var scope: ListingScope { self == .allFiles ? .subtree : .folder }
     }
 
     enum Sheet: Identifiable {
@@ -68,6 +74,8 @@ final class BrowserModel {
     private(set) var rows: [ListingRow] = []
     /// Increments whenever `rows` changes so the table knows to reload.
     private(set) var rowsRevision = 0
+    /// Increments when a re-sort rebuilds `rows` from everything listed, so a merge that started before drops its rows.
+    private var rowsRebuilds = 0
     private var accumulator: ListingAccumulator
     private var versionFolders: [ListingRow] = []
     private var versionItems: [ListingRow] = []
@@ -79,6 +87,10 @@ final class BrowserModel {
     private(set) var hasMore = false
     private(set) var sortColumn: ListingSortColumn = .name
     private(set) var sortAscending = true
+    /// The sort order of the scope not shown (All Files keeps its own, newest first by default).
+    private var sortMemory = ListingSortMemory()
+    /// A key to select once the next listing has it (Show in Enclosing Folder).
+    private var pendingReveal: String?
     var selection: Set<String> = [] { didSet { if selection != oldValue { selectionChanged() } } }
     private(set) var inspector: InspectorModel?
     var sheet: Sheet?
@@ -123,12 +135,12 @@ final class BrowserModel {
     var canGoForward: Bool { history.canGoForward }
     var canGoUp: Bool { ObjectPath.parent(of: prefix) != nil }
     var selectedRows: [ListingRow] { selection.isEmpty ? [] : rows.filter { selection.contains($0.id) } }
-    var folderCount: Int { mode == .objects ? accumulator.folderCount : versionFolders.count }
-    var objectCount: Int { mode == .objects ? accumulator.objectCount : versionItems.count }
-    var loadedBytes: Int64 { mode == .objects ? accumulator.totalBytes : versionItems.reduce(0) { $0 &+ $1.size } }
+    var folderCount: Int { mode == .versions ? versionFolders.count : accumulator.folderCount }
+    var objectCount: Int { mode == .versions ? versionItems.count : accumulator.objectCount }
+    var loadedBytes: Int64 { mode == .versions ? versionItems.reduce(0) { $0 &+ $1.size } : accumulator.totalBytes }
 
-    /// What is shown: versions always use the list.
-    var effectiveViewStyle: BrowserViewStyle { mode == .versions ? .list : viewStyle }
+    /// What is shown: columns describe a folder hierarchy, so All Files and Versions always use the list.
+    var effectiveViewStyle: BrowserViewStyle { mode == .objects ? viewStyle : .list }
     var isColumnView: Bool { effectiveViewStyle == .columns }
     /// The folders shown as columns, root first; the last one is the current folder.
     var columnPrefixes: [String] { isColumnView ? ObjectPath.columnPrefixes(of: prefix) : [prefix] }
@@ -182,13 +194,17 @@ final class BrowserModel {
         let previous = prefix
         let handed = isColumnView ? columnState() : nil
         guard move(&history), prefix != previous else { return }
-        if !filterText.isEmpty {
-            filterText = ""
-            filterTask?.cancel() // after the assignment, which scheduled a reload
-        }
+        clearFilterWithoutReload()
         selection = []
         let seed = syncColumns(handed: handed)
         reloadListing(seed: seed, delay: seed == nil ? listingDelay : 0)
+    }
+
+    /// Empties the filter for a listing the caller starts itself.
+    private func clearFilterWithoutReload() {
+        guard !filterText.isEmpty else { return }
+        filterText = ""
+        filterTask?.cancel() // after the assignment, which scheduled a reload
     }
 
     // MARK: Column view
@@ -196,9 +212,10 @@ final class BrowserModel {
     /// The current folder's listing as a column, when it is complete enough to reuse (objects, unfiltered, settled).
     private func columnState() -> FolderColumnState? {
         // No page in flight and rows in step with the accumulator: a merge still running in the background would
-        // otherwise leave the handed-over column without that page for good.
-        guard mode == .objects, filterText.isEmpty, !isLoading, !isLoadingMore, !isLoadingAll, !isSorting, error == nil, pendingRows.isEmpty,
-              rows.count == accumulator.folderCount + accumulator.objectCount else { return nil }
+        // otherwise leave the handed-over column without that page for good. The scope check keeps an All Files listing
+        // out of the columns in the moment between switching to Objects and listing the folder.
+        guard mode == .objects, accumulator.scope == .folder, filterText.isEmpty, !isLoading, !isLoadingMore, !isLoadingAll, !isSorting,
+              error == nil, pendingRows.isEmpty, rows.count == accumulator.folderCount + accumulator.objectCount else { return nil }
         return FolderColumnState(accumulator: accumulator, sortedRows: rows, sortColumn: sortColumn, ascending: sortAscending)
     }
 
@@ -266,10 +283,42 @@ final class BrowserModel {
 
     func setMode(_ newMode: Mode) {
         guard newMode != mode else { return }
-        mode = newMode
+        switchMode(to: newMode)
         selection = []
         syncColumns(handed: nil)
         reloadListing()
+    }
+
+    /// All Files at `folder` (Show All Files on a folder row).
+    func showAllFiles(in folder: String) {
+        guard folder != prefix else { return setMode(.allFiles) }
+        switchMode(to: .allFiles) // the visit below lists the folder
+        visit(folder)
+    }
+
+    /// Objects at the folder of `row`, with `row` selected once it is listed (Show in Enclosing Folder in All Files).
+    func showInEnclosingFolder(_ row: ListingRow) {
+        guard mode == .allFiles, row.kind == .object, let folder = ObjectPath.parent(of: row.key) else { return }
+        switchMode(to: .objects)
+        pendingReveal = row.key
+        if folder == prefix {
+            clearFilterWithoutReload()
+            selection = []
+            reloadListing(seed: syncColumns(handed: nil))
+        } else {
+            visit(folder)
+        }
+    }
+
+    /// Changes the mode and applies its scope's sort order before anything is listed, so pages merge in the right order.
+    /// The caller lists.
+    private func switchMode(to newMode: Mode) {
+        guard newMode != mode else { return }
+        sortMemory.remember(ListingSortOrder(column: sortColumn, ascending: sortAscending), for: mode.scope)
+        mode = newMode
+        let order = sortMemory.order(for: newMode.scope)
+        sortColumn = order.column
+        sortAscending = order.ascending
     }
 
     // MARK: Listing
@@ -299,6 +348,8 @@ final class BrowserModel {
         isSorting = false
         generation += 1
         let current = generation
+        let reveal = pendingReveal
+        pendingReveal = nil
         versionFolders = []
         versionItems = []
         versionMarker = (nil, nil)
@@ -306,6 +357,7 @@ final class BrowserModel {
         isLoadingMore = false
         error = nil
         pendingRows = []
+        lastPresented = .distantPast // the first page of every listing is shown as soon as it arrives
         // Adopt only a listing already in the current order (re-sorting a large one here would block the main actor).
         if let seed, mode == .objects, filterText.isEmpty, seed.prefix == prefix, seed.sortColumn == sortColumn,
            seed.sortAscending == sortAscending {
@@ -313,21 +365,71 @@ final class BrowserModel {
             hasMore = seed.hasMore
             isLoading = false
             applyRows(seed.rows, keepSelection: true)
+            if let reveal { select(key: reveal) }
             return
         }
-        accumulator = ListingAccumulator(prefix: prefix)
+        let autoLoad: ListingAutoLoad = switch mode {
+        case .allFiles: .allFiles
+        case .objects: reveal.map(ListingAutoLoad.reveal) ?? .none
+        case .versions: .none
+        }
+        accumulator = ListingAccumulator(prefix: prefix, scope: mode.scope)
         hasMore = false
         isLoading = true
+        // All Files lists everything by itself: progress and Stop from the first page, presentation throttled.
+        isLoadingAll = autoLoad == .allFiles
         applyRows([], keepSelection: true)
         loadTask = Task { [weak self] in
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled else { return }
             }
-            await self?.loadNextPage(generation: current)
-            // An older listing that was cancelled must not end the loading state of the newer one.
-            if self?.generation == current { self?.isLoading = false }
+            await self?.loadPages(generation: current, autoLoad: autoLoad)
         }
+    }
+
+    /// Lists the first page, then more while `autoLoad` asks for them, and finally selects its reveal key.
+    private func loadPages(generation current: Int, autoLoad: ListingAutoLoad) async {
+        var pagesLoaded = 0
+        var keyListed = false
+        while true {
+            let (foldersBefore, objectsBefore) = (accumulator.folderCount, accumulator.objectCount)
+            await loadNextPage(generation: current)
+            // A newer listing, Stop or Load All took over and owns the loading flags.
+            guard current == generation, !Task.isCancelled else { return }
+            isLoading = false
+            pagesLoaded += 1
+            if let key = autoLoad.revealKey, !keyListed {
+                // A non-empty key ending in `/` is listed as a folder in its folder.
+                keyListed = accumulator.objects.dropFirst(objectsBefore).contains { $0.key == key }
+                    || accumulator.folders.dropFirst(foldersBefore).contains { $0.key == key }
+            }
+            guard error == nil, autoLoad.wantsAnotherPage(hasMore: hasMore, objectCount: accumulator.objectCount, pagesLoaded: pagesLoaded,
+                                                         keyListed: keyListed) else { break }
+            isLoadingMore = true
+        }
+        isLoadingAll = false
+        isLoadingMore = false
+        await flushPending(generation: current)
+        guard current == generation, let key = autoLoad.revealKey else { return }
+        if keyListed {
+            select(key: key)
+        } else if error == nil {
+            let name = ObjectPath.lastComponent(of: key)
+            toast(hasMore ? "“\(name)” is beyond the first \(rows.count.formatted()) entries of this folder. Type its name in the filter to find it."
+                : "“\(name)” is no longer in this folder.", isError: true)
+        }
+    }
+
+    /// Continues a listing stopped before anything was shown: All Files lists by itself again (up to its limit), the
+    /// other modes load everything.
+    func continueListing() {
+        guard mode == .allFiles else { return loadAll() }
+        guard hasMore, !isLoading, !isLoadingMore, !isLoadingAll else { return }
+        loadTask?.cancel()
+        isLoadingAll = true
+        let current = generation
+        loadTask = Task { [weak self] in await self?.loadPages(generation: current, autoLoad: .allFiles) }
     }
 
     /// Reloads shortly (coalesces bursts, e.g. many finished transfers).
@@ -350,12 +452,14 @@ final class BrowserModel {
     }
 
     func loadMoreIfNeeded() {
-        guard hasMore, !isLoading, !isLoadingMore else { return }
+        // Never next to Load All or auto-load: two page loads from the same token would add the same page twice.
+        guard hasMore, !isLoading, !isLoadingMore, !isLoadingAll else { return }
         isLoadingMore = true
         let current = generation
         loadTask = Task { [weak self] in
             await self?.loadNextPage(generation: current)
-            if self?.generation == current { self?.isLoadingMore = false }
+            // Load All cancels this task and owns the flags from then on.
+            if self?.generation == current, !Task.isCancelled { self?.isLoadingMore = false }
         }
     }
 
@@ -371,19 +475,23 @@ final class BrowserModel {
                 await self.loadNextPage(generation: current)
                 if self.error != nil { break }
             }
-            // A newer listing owns the loading flags; clearing them would let two page loads run at once.
-            guard let self, self.generation == current else { return }
+            // A newer listing, or Stop followed by another Load All, owns the loading flags; clearing them would let two
+            // page loads run at once.
+            guard let self, self.generation == current, !Task.isCancelled else { return }
             self.isLoadingAll = false
             self.isLoadingMore = false
             await self.flushPending(generation: current)
         }
     }
 
+    /// Stops Load All, or All Files listing by itself; what is listed stays, and Load More and Load All continue from there.
     func stopLoadingAll() {
         loadTask?.cancel()
+        isLoading = false
         isLoadingAll = false
         isLoadingMore = false
         let current = generation
+        listingStopped(generation: current) // now, not when the cancelled request unwinds: no "empty" flash meanwhile
         Task { [weak self] in await self?.flushPending(generation: current) }
     }
 
@@ -396,10 +504,15 @@ final class BrowserModel {
         let listingPrefix = ObjectPath.listingPrefix(folder: prefix, filter: filterText)
         do {
             switch mode {
-            case .objects:
+            case .objects, .allFiles:
                 let token = accumulator.nextToken
-                let page = try await storage.listObjects(ListObjectsRequest(bucket: bucket, prefix: listingPrefix, token: token))
-                guard current == generation, !Task.isCancelled else { return }
+                // The accumulator's scope decides the delimiter, so the request and the merge always agree.
+                let page = try await storage.listObjects(ListObjectsRequest(bucket: bucket, prefix: listingPrefix,
+                                                                            delimiter: accumulator.scope.delimiter, token: token))
+                guard current == generation, !Task.isCancelled else { return listingStopped(generation: current) }
+                if page.isTruncated, let next = page.nextToken, next == token {
+                    throw StorageError.invalidResponse("The server returned the same listing page twice.")
+                }
                 let (folderCount, objectCount) = (accumulator.folderCount, accumulator.objectCount)
                 accumulator.append(page)
                 hasMore = !accumulator.isComplete
@@ -407,7 +520,7 @@ final class BrowserModel {
             case .versions:
                 let page = try await storage.listObjectVersions(VersionListRequest(bucket: bucket, prefix: listingPrefix, keyMarker: versionMarker.key,
                                                                                     versionIDMarker: versionMarker.version))
-                guard current == generation, !Task.isCancelled else { return }
+                guard current == generation, !Task.isCancelled else { return listingStopped(generation: current) }
                 let known = Set(versionFolders.map(\.key))
                 let newFolders = page.commonPrefixes.filter { !known.contains($0) }.map { ListingRow.folder($0, prefix: prefix) }
                 let newItems = ListingRow.versionRows(page.versions, prefix: prefix)
@@ -419,56 +532,85 @@ final class BrowserModel {
                 await present(newFolders + newItems, generation: current)
             }
         } catch {
-            guard current == generation else { return }
             let wrapped = StorageError.wrap(error)
+            if wrapped.isCancellation, Task.isCancelled { return listingStopped(generation: current) }
+            guard current == generation else { return }
+            // A cancellation this task did not ask for (the URL loading system gave up) ends paging like a failure, so
+            // Load All and auto-load cannot request the same page again forever.
             if !wrapped.isCancellation { self.error = wrapped.description }
             hasMore = false
         }
     }
 
-    /// Merges newly listed rows into the sorted rows (off the main actor for large listings) and publishes them.
-    /// While "Load All" runs, presentation is throttled so a million keys never cause quadratic main-thread work.
-    private func present(_ newRows: [ListingRow], generation current: Int) async {
-        pendingRows += newRows
-        if isLoadingAll, hasMore, Date().timeIntervalSince(lastPresented) < 0.75 { return }
-        let incoming = pendingRows
-        pendingRows = []
-        let existing = rows
-        let column = sortColumn
-        let ascending = sortAscending
-        let merged: [ListingRow]
-        if mode == .versions && column == .name && ascending {
-            // Server order (key, newest version first), folders first.
-            merged = existing.filter(\.isFolder) + incoming.filter(\.isFolder) + existing.filter { !$0.isFolder } + incoming.filter { !$0.isFolder }
-        } else if existing.count + incoming.count > 3_000 {
-            merged = await Task.detached(priority: .userInitiated) {
-                ListingSorter.merging(existing, with: incoming, by: column, ascending: ascending)
-            }.value
-        } else {
-            merged = ListingSorter.merging(existing, with: incoming, by: column, ascending: ascending)
-        }
-        guard current == generation else { return }
-        lastPresented = Date()
-        applyRows(merged, keepSelection: true)
+    /// A page load of the current listing was cancelled (Stop, or Load All taking over): nothing failed, so paging
+    /// continues from the last listed page. A cancelled first page leaves an empty listing that is not complete.
+    private func listingStopped(generation current: Int) {
+        guard current == generation, mode != .versions else { return }
+        hasMore = !accumulator.isComplete
     }
 
-    /// Re-sorts everything after the sort order changed.
+    /// Merges newly listed rows into the sorted rows (off the main actor for large listings) and publishes them.
+    /// While "Load All" runs, presentation is throttled so a million keys never cause quadratic main-thread work.
+    ///
+    /// Merges run off the main actor, so another merge or a re-sort can write `rows` meanwhile. A merge applies its
+    /// result only onto the rows it started from; otherwise it merges its rows again into the newer ones, or drops
+    /// them when a re-sort rebuilt `rows` from everything listed (which includes them).
+    private func present(_ newRows: [ListingRow], generation current: Int) async {
+        pendingRows += newRows
+        // A re-sort merges these rows when it finishes.
+        guard !isSorting else { return }
+        if isLoadingAll, hasMore, Date().timeIntervalSince(lastPresented) < 0.75 { return }
+        while current == generation, !isSorting, !pendingRows.isEmpty {
+            let incoming = pendingRows
+            pendingRows = []
+            let existing = rows
+            let base = rowsRevision
+            let rebuilds = rowsRebuilds
+            let column = sortColumn
+            let ascending = sortAscending
+            let merged: [ListingRow]
+            if mode == .versions && column == .name && ascending {
+                // Server order (key, newest version first), folders first.
+                merged = existing.filter(\.isFolder) + incoming.filter(\.isFolder) + existing.filter { !$0.isFolder } + incoming.filter { !$0.isFolder }
+            } else if existing.count + incoming.count > 3_000 {
+                merged = await Task.detached(priority: .userInitiated) {
+                    ListingSorter.merging(existing, with: incoming, by: column, ascending: ascending)
+                }.value
+            } else {
+                merged = ListingSorter.merging(existing, with: incoming, by: column, ascending: ascending)
+            }
+            guard current == generation else { return }
+            switch ListingMergeOutcome.decide(rowsUnchanged: base == rowsRevision, rebuiltSince: rebuilds != rowsRebuilds, sorting: isSorting) {
+            case .apply:
+                lastPresented = Date()
+                applyRows(merged, keepSelection: true)
+            case .mergeAgain:
+                pendingRows = incoming + pendingRows
+            case .drop:
+                break
+            }
+        }
+    }
+
+    /// Rebuilds `rows` from everything listed so far in the new sort order, then merges what was listed meanwhile.
+    /// Everything listed (not `rows`) is the source, so neither a merge in flight nor a superseded re-sort loses a page.
     private func resort(generation current: Int) async {
-        let all = rows + pendingRows
+        let listed = mode == .versions ? versionFolders + versionItems : accumulator.folders + accumulator.objects
         pendingRows = []
         let column = sortColumn
         let ascending = sortAscending
         let sorted: [ListingRow]
         if mode == .versions && column == .name && ascending {
-            let unsorted = versionFolders + versionItems
-            sorted = unsorted.filter(\.isFolder) + unsorted.filter { !$0.isFolder }
+            sorted = listed.filter(\.isFolder) + listed.filter { !$0.isFolder }
         } else {
-            sorted = await Task.detached(priority: .userInitiated) { ListingSorter.sorted(all, by: column, ascending: ascending) }.value
+            sorted = await Task.detached(priority: .userInitiated) { ListingSorter.sorted(listed, by: column, ascending: ascending) }.value
         }
         // A newer sort cancels this one; the detached sort still finishes, so check before applying.
         guard current == generation, !Task.isCancelled else { return }
+        rowsRebuilds &+= 1
         isSorting = false
         applyRows(sorted, keepSelection: true)
+        await present([], generation: current)
     }
 
     func setSort(_ column: ListingSortColumn, ascending: Bool) {

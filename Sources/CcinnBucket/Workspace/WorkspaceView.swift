@@ -108,7 +108,7 @@ struct WorkspaceView: View {
     }
 }
 
-/// List or columns, like Finder's view buttons (Versions always use the list).
+/// List or columns, like Finder's view buttons (All Files and Versions always use the list).
 private struct ViewStylePicker: View {
     let browser: BrowserModel?
 
@@ -119,8 +119,16 @@ private struct ViewStylePicker: View {
         }
         .pickerStyle(.segmented)
         .labelStyle(.iconOnly)
-        .disabled(browser == nil || browser?.mode == .versions)
-        .help(browser?.mode == .versions ? "Versions are always shown as a list" : "Show items in a list (⌘2) or in columns (⌘3)")
+        .disabled(browser == nil || browser?.mode != .objects)
+        .help(help)
+    }
+
+    private var help: String {
+        switch browser?.mode {
+        case .allFiles: "All Files are always shown as a list"
+        case .versions: "Versions are always shown as a list"
+        case .objects, nil: "Show items in a list (⌘2) or in columns (⌘3)"
+        }
     }
 }
 

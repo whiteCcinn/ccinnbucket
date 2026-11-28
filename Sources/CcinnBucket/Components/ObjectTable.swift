@@ -88,7 +88,12 @@ struct ObjectTable: NSViewRepresentable {
         let coordinator = context.coordinator
         let previous = coordinator.parent
         coordinator.parent = self
-        if previous.showsVersions != showsVersions { coordinator.configureColumns() }
+        if previous.showsVersions != showsVersions {
+            coordinator.configureColumns()
+        } else if previous.sortColumn != sortColumn || previous.sortAscending != sortAscending {
+            // The model changed the order itself (switching to or from All Files): move the header's indicator.
+            coordinator.applySortIndicator()
+        }
         if previous.revision != revision || previous.showsVersions != showsVersions {
             coordinator.reload()
         } else if previous.selection != selection {
@@ -102,6 +107,7 @@ struct ObjectTable: NSViewRepresentable {
         var parent: ObjectTable
         weak var tableView: ObjectTableView?
         private var applyingSelection = false
+        private var applyingSort = false
         private var lastNearEndRequest = -1
 
         static let dateFormatter: DateFormatter = {
@@ -159,10 +165,20 @@ struct ObjectTable: NSViewRepresentable {
                 tableView.addTableColumn(column)
             }
             if parent.style == .list {
-                tableView.sortDescriptors = [NSSortDescriptor(key: parent.sortColumn.rawValue, ascending: parent.sortAscending)]
+                applySortIndicator()
             } else {
                 tableView.sizeLastColumnToFit()
             }
+        }
+
+        /// Shows the model's sort order in the header without reporting it back as a user's choice.
+        func applySortIndicator() {
+            guard let tableView, parent.style == .list else { return }
+            let wanted = [NSSortDescriptor(key: parent.sortColumn.rawValue, ascending: parent.sortAscending)]
+            guard tableView.sortDescriptors != wanted else { return }
+            applyingSort = true
+            tableView.sortDescriptors = wanted
+            applyingSort = false
         }
 
         /// Makes the table the first responder once it is in a window (a column that was just shown may not be yet).
@@ -338,7 +354,7 @@ struct ObjectTable: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
-            guard let descriptor = tableView.sortDescriptors.first, let key = descriptor.key,
+            guard !applyingSort, let descriptor = tableView.sortDescriptors.first, let key = descriptor.key,
                   let column = ListingSortColumn(rawValue: key) else { return }
             parent.actions.sort(column, descriptor.ascending)
         }

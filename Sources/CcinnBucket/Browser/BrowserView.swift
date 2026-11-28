@@ -71,12 +71,21 @@ struct BrowserView: View {
             }
             .padding(30)
             .frame(maxWidth: 560)
-        } else if model.isLoading, model.rows.isEmpty {
-            ProgressView("Listing \(model.prefix.isEmpty ? model.bucket : model.prefix)…")
+        } else if model.rows.isEmpty, model.isLoading || model.isLoadingAll || model.isLoadingMore {
+            // All Files keeps listing while its first pages hold only folder markers, so nothing is shown yet.
+            let folder = model.prefix.isEmpty ? model.bucket : model.prefix
+            ProgressView(model.mode == .allFiles ? "Listing every file under \(folder)…" : "Listing \(folder)…")
                 .controlSize(.small)
+        } else if model.rows.isEmpty, model.hasMore {
+            // Stopped before anything was shown: nothing is known about the folder yet.
+            ContentUnavailableView {
+                Label("Listing Stopped", systemImage: "pause.circle")
+            } actions: {
+                Button("Continue") { model.continueListing() }
+            }
         } else if model.rows.isEmpty {
             ContentUnavailableView {
-                Label(model.filterText.isEmpty ? "Empty Folder" : "No Matches", systemImage: model.filterText.isEmpty ? "tray" : "magnifyingglass")
+                Label(model.filterText.isEmpty ? emptyTitle : "No Matches", systemImage: model.filterText.isEmpty ? "tray" : "magnifyingglass")
             } description: {
                 if model.filterText.isEmpty {
                     Text(model.isReadOnly ? "This folder has no objects." : "Drop files or folders here to upload them.")
@@ -86,6 +95,8 @@ struct BrowserView: View {
             }
         }
     }
+
+    private var emptyTitle: String { model.mode == .allFiles ? "No Files" : "Empty Folder" }
 
     /// Progress of counting objects for an operation (both views).
     @ViewBuilder
@@ -154,18 +165,20 @@ private struct PathBar: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
-            .help("Shows keys starting with this text in the current folder (server-side)")
+            .help(model.mode == .allFiles ? "Shows files whose path below this folder starts with this text, e.g. 2024/06 (server-side)"
+                : "Shows keys starting with this text in the current folder (server-side)")
             if model.isColumnView {
                 SortMenu(model: model)
             }
             Picker("", selection: Binding(get: { model.mode }, set: { model.setMode($0) })) {
                 Text("Objects").tag(BrowserModel.Mode.objects)
+                Text("All Files").tag(BrowserModel.Mode.allFiles)
                 Text("Versions").tag(BrowserModel.Mode.versions)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 160)
-            .help("Show every version and delete marker")
+            .frame(width: 240)
+            .help("Objects: this folder (⌘2, ⌘3) · All Files: every file below it, newest first (⌥⌘A) · Versions: every version and delete marker (⌥⌘V)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -241,6 +254,12 @@ private struct StatusBar: View {
                 if model.isLoadingMore { ProgressView().controlSize(.mini) }
                 Button("Load More") { model.loadMoreIfNeeded() }.buttonStyle(.link).font(.caption)
                 Button("Load All") { model.loadAll() }.buttonStyle(.link).font(.caption)
+                if model.mode == .allFiles, !model.isLoadingMore {
+                    Label("Order covers listed files only", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .help("Servers list keys in name order, so files not listed yet may be newer. Load All lists the rest.")
+                }
             }
             Spacer()
             if !model.selection.isEmpty {
@@ -258,11 +277,15 @@ private struct StatusBar: View {
     private var summary: String {
         var parts: [String] = []
         if model.folderCount > 0 { parts.append("\(model.folderCount.formatted()) folder\(model.folderCount == 1 ? "" : "s")") }
-        let noun = model.mode == .versions ? "version" : "object"
+        let noun = switch model.mode {
+        case .objects: "object"
+        case .allFiles: "file"
+        case .versions: "version"
+        }
         parts.append("\(model.objectCount.formatted()) \(noun)\(model.objectCount == 1 ? "" : "s")")
         parts.append(SizeFormat.bytes(model.loadedBytes))
         var text = parts.joined(separator: " · ")
-        if model.hasMore { text += " loaded · more available" }
+        if model.hasMore { text += model.isLoadingAll ? " loaded · listing…" : " loaded · more available" }
         return text
     }
 
@@ -312,8 +335,12 @@ struct ObjectMenuBuilder {
         let anyVersion = rows.contains { $0.kind == .version }
         if let single, single.isFolder {
             menu.addItem(item("Open", "folder") { model.open(single) })
+            menu.addItem(item("Show All Files", "list.bullet.indent") { model.showAllFiles(in: single.key) })
         } else if let single, !(single.version?.isDeleteMarker ?? false) {
             menu.addItem(item("Quick Look", "eye") { model.sheet = .preview(single) })
+            if model.mode == .allFiles, single.kind == .object {
+                menu.addItem(item("Show in Enclosing Folder", "folder") { model.showInEnclosingFolder(single) })
+            }
         }
         menu.addItem(item(rows.count == 1 ? "Download…" : "Download \(rows.count) Items…", "arrow.down.circle") {
             model.chooseDownloadDestination(for: rows)

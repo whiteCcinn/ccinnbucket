@@ -92,11 +92,14 @@ struct RenameSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
         } buttons: {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-            Button("Rename", action: rename).keyboardShortcut(.defaultAction).disabled(name.isEmpty || name == row.name || working)
+            Button("Rename", action: rename).keyboardShortcut(.defaultAction).disabled(name.isEmpty || name == currentName || working)
         }
         .frame(width: 440)
-        .onAppear { name = row.name }
+        .onAppear { name = currentName }
     }
+
+    /// The last path component: in All Files a row's name is its path below the folder, and a new name cannot contain `/`.
+    private var currentName: String { ObjectPath.lastComponent(of: row.key) }
 
     private func rename() {
         working = true
@@ -132,12 +135,17 @@ struct TransferDestinationSheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let nested = rows.first(where: { $0.kind != .folder && $0.name.contains("/") }) {
+                // All Files: same-named files from different folders would otherwise replace each other.
+                Text("Paths below \(model.prefix.isEmpty ? "the bucket root" : model.prefix) are kept: “\(nested.name)” goes to \(destinationPrefix)\(nested.name).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } buttons: {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
             Button(move ? "Move" : "Copy") {
-                var destination = prefix.trimmingCharacters(in: .whitespaces)
-                if !destination.isEmpty, !destination.hasSuffix("/") { destination += "/" }
-                model.transfer(rows, toBucket: bucket, prefix: destination, move: move)
+                model.transfer(rows, toBucket: bucket, prefix: destinationPrefix, move: move)
                 dismiss()
             }
             .keyboardShortcut(.defaultAction)
@@ -151,6 +159,13 @@ struct TransferDestinationSheet: View {
     }
 
     private var itemsDescription: String { rows.count == 1 ? "“\(rows[0].name)”" : "\(rows.count) Items" }
+
+    /// The typed folder as a prefix (trimmed, ending in `/` unless it is the bucket root).
+    private var destinationPrefix: String {
+        var destination = prefix.trimmingCharacters(in: .whitespaces)
+        if !destination.isEmpty, !destination.hasSuffix("/") { destination += "/" }
+        return destination
+    }
 }
 
 struct PresignSheet: View {
@@ -219,7 +234,9 @@ struct PresignSheet: View {
         guard problem == nil else { return }
         Task {
             do {
-                let link = try await model.presignedURL(for: row, expires: seconds, downloadName: forceDownload ? row.name : nil)
+                // The file name only: in All Files a row's name is its path below the folder.
+                let downloadName = forceDownload ? ObjectPath.lastComponent(of: row.key) : nil
+                let link = try await model.presignedURL(for: row, expires: seconds, downloadName: downloadName)
                 url = link
                 Pasteboard.copy(link.absoluteString)
                 copied = true

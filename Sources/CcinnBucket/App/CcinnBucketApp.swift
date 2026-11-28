@@ -153,9 +153,9 @@ struct ConnectingView: View {
 ///
 ///     CcinnBucket --account <saved name>
 ///     CcinnBucket --connect http://127.0.0.1:19900 --access-key AK --secret-key SK [--kind minio] [--region r] [--name n] [--read-only]
-///                 [--bucket b] [--prefix p/] [--select key] [--view list|columns] [--versions] [--sort size|modified] [--load-all]
+///                 [--bucket b] [--prefix p/] [--select key] [--view list|columns] [--versions | --all-files] [--sort size|modified] [--load-all]
 ///                 [--settings versioning|lifecycle|cors|policy|acl|encryption|uploads] [--transfers] [--upload /path/file]
-///                 [--preview] [--edit-metadata] [--confirm-delete] [--share] [--hide-inspector]
+///                 [--preview] [--edit-metadata] [--confirm-delete] [--share] [--show-in-folder] [--hide-inspector]
 ///     CcinnBucket --data-dir /tmp/demo --demo-accounts [--new-account minio|oss|…] [--export-connections] [--import-connections file]
 ///     … [--duplicate-window] [--appearance light|dark] [--snapshot out.png --snapshot-delay 6 --quit-after-snapshot [--snapshot-window title]]
 ///
@@ -221,6 +221,7 @@ enum LaunchArguments {
         guard let browser = workspace.browser else { return }
         if let style = value("--view").flatMap(BrowserViewStyle.init(rawValue:)) { browser.setViewStyle(style, remember: false) }
         if has("--versions") { browser.setMode(.versions) }
+        if has("--all-files") { browser.setMode(.allFiles) }
         await waitUntil { !browser.isLoading }
         if let sort = value("--sort") {
             switch sort {
@@ -242,6 +243,7 @@ enum LaunchArguments {
             if has("--preview"), let row = browser.selectedRows.first { browser.sheet = .preview(row) }
             if has("--share"), let row = browser.selectedRows.first { browser.sheet = .presign(row) }
             if has("--confirm-delete") { browser.requestDelete(browser.selectedRows) }
+            if has("--show-in-folder"), let row = browser.selectedRows.first { browser.showInEnclosingFolder(row) }
         }
         if let raw = value("--settings") {
             workspace.settingsBucket = browser.bucket
@@ -554,10 +556,10 @@ struct AppCommands: Commands {
         CommandGroup(before: .toolbar) {
             Toggle("as List", isOn: Binding(get: { browser?.effectiveViewStyle == .list }, set: { if $0 { browser?.setViewStyle(.list) } }))
                 .keyboardShortcut("2", modifiers: .command)
-                .disabled(browser == nil || browser?.mode == .versions)
+                .disabled(browser == nil || browser?.mode != .objects)
             Toggle("as Columns", isOn: Binding(get: { browser?.effectiveViewStyle == .columns }, set: { if $0 { browser?.setViewStyle(.columns) } }))
                 .keyboardShortcut("3", modifiers: .command)
-                .disabled(browser == nil || browser?.mode == .versions)
+                .disabled(browser == nil || browser?.mode != .objects)
             Divider()
         }
         CommandMenu("Go") {
@@ -575,7 +577,7 @@ struct AppCommands: Commands {
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(browser == nil)
             Button("Load All Pages") { browser?.loadAll() }
-                .disabled(!(browser?.hasMore ?? false))
+                .disabled(!(browser?.hasMore ?? false) || browser?.isLoadingAll == true)
         }
         CommandMenu("Object") {
             Button("Upload…") { if let browser { UploadPanel.run(model: browser) } }
@@ -591,6 +593,9 @@ struct AppCommands: Commands {
                 .keyboardShortcut(.delete, modifiers: .command)
                 .disabled((browser?.actionRows.isEmpty ?? true) || workspace?.isReadOnly == true)
             Divider()
+            Button("Show All Files") { browser?.setMode(browser?.mode == .allFiles ? .objects : .allFiles) }
+                .keyboardShortcut("a", modifiers: [.command, .option])
+                .disabled(browser == nil)
             Button("Show Versions") { browser?.setMode(browser?.mode == .versions ? .objects : .versions) }
                 .keyboardShortcut("v", modifiers: [.command, .option])
                 .disabled(browser == nil)

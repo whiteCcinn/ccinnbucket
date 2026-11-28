@@ -63,10 +63,30 @@ public struct ListingRow: Hashable, Sendable, Identifiable {
     }
 }
 
-/// Merges listing pages into rows for one folder: common prefixes and folder markers become folder rows
-/// (deduplicated), the folder's own marker is hidden, and objects keep server order (lexicographic).
+/// What one listing covers.
+public enum ListingScope: Sendable, Hashable {
+    /// The folder's direct children: delimiter `/`, subfolders as folder rows.
+    case folder
+    /// Every object below the folder at any depth (All Files): no delimiter, no folder rows.
+    case subtree
+
+    /// The delimiter of the listing request.
+    public var delimiter: String? {
+        switch self {
+        case .folder: "/"
+        case .subtree: nil
+        }
+    }
+}
+
+/// Merges listing pages into rows for one folder, in server order (lexicographic).
+/// - Folder scope: common prefixes and direct-child folder markers become folder rows (deduplicated); the folder's own
+///   marker is hidden.
+/// - Subtree scope: every object below the folder becomes a row named by its path relative to the folder; folder markers
+///   at any depth are hidden.
 public struct ListingAccumulator: Sendable {
     public let prefix: String
+    public let scope: ListingScope
     public private(set) var folders: [ListingRow] = []
     public private(set) var objects: [ListingRow] = []
     public private(set) var isComplete = false
@@ -74,11 +94,21 @@ public struct ListingAccumulator: Sendable {
     public private(set) var totalBytes: Int64 = 0
     private var knownFolders = Set<String>()
 
-    public init(prefix: String) {
+    public init(prefix: String, scope: ListingScope = .folder) {
         self.prefix = prefix
+        self.scope = scope
     }
 
     public mutating func append(_ page: ListPage) {
+        switch scope {
+        case .folder: appendChildren(of: page)
+        case .subtree: appendSubtree(of: page)
+        }
+        nextToken = page.isTruncated ? page.nextToken : nil
+        isComplete = nextToken == nil
+    }
+
+    private mutating func appendChildren(of page: ListPage) {
         for commonPrefix in page.commonPrefixes where knownFolders.insert(commonPrefix).inserted {
             folders.append(.folder(commonPrefix, prefix: prefix))
         }
@@ -88,11 +118,20 @@ public struct ListingAccumulator: Sendable {
                 if knownFolders.insert(object.key).inserted { folders.append(.folder(object.key, prefix: prefix)) }
                 continue
             }
-            objects.append(.object(object, prefix: prefix))
-            totalBytes &+= max(0, object.size)
+            appendObject(object)
         }
-        nextToken = page.isTruncated ? page.nextToken : nil
-        isComplete = nextToken == nil
+    }
+
+    /// Without a delimiter the server sends no common prefixes; any it sends anyway are not files, so they are ignored.
+    private mutating func appendSubtree(of page: ListPage) {
+        for object in page.objects where !object.isFolderMarker {
+            appendObject(object)
+        }
+    }
+
+    private mutating func appendObject(_ object: ObjectEntry) {
+        objects.append(.object(object, prefix: prefix))
+        totalBytes &+= max(0, object.size)
     }
 
     /// Folders first (sorted by name), then objects in server order.
