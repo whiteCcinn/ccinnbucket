@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-29
+
+### Added
+
+- **All Files, newest first.** A third browser mode next to Objects and Versions (**Object ▸ Show All Files** ⌥⌘A, or **Show All Files** on a folder) lists every file below the current folder, at any depth, sorted by last-modified date with the newest first.
+  - Each row shows its path below the folder; folder markers are hidden. Column headers re-sort the list, and All Files remembers its own sort separately from the folder's.
+  - Listing continues by itself, because the order needs every key. It stops at 100,000 files (progress and Stop while it runs), and the status bar says when the order covers only the files listed so far. **Load All** continues.
+  - The filter narrows by path below the folder (`2024/06`). Breadcrumbs, Back/Forward and ⌘↑ stay in All Files.
+  - Every object action works on the rows. **Show in Enclosing Folder** switches to Objects at the file's folder with the file selected.
+
+### Fixed
+
+- Stopping **Load All** while a page was being listed hid **Load More** and **Load All**, although more pages existed.
+- Choosing **Load All** while a page was loading could let a later scroll list a page that Load All was also listing, adding its rows twice.
+- Changing the sort while a large listing was still loading could drop some rows from the list or keep the old order under the new header.
+- A server that repeated a listing page's continuation token made **Load All** request it forever; it is now reported as an error.
+
 ## [1.3.0] - 2026-11-19
 
 ### Added
@@ -76,7 +93,8 @@ First public release.
 - **MCP server for AI clients.** `CcinnBucket.app/Contents/MacOS/CcinnBucket mcp [--profile <name|id>] [--read-only]` runs a headless Model Context Protocol server over stdio with the tools `list_connections`, `list_buckets`, `list_objects`, `head_object`, `read_object_text` and `object_versions`, plus `put_text_object`, `delete_objects`, `copy_object` and `presign_url` for accounts with read & write access.
 - Per-account **AI access via MCP** (Disabled / Read-only / Read & write, disabled by default) in the account editor and in **Settings → MCP**, with copy-ready setup for Claude Code, Codex and Claude Desktop; app-enforced limits and an audit log in `mcp-audit.jsonl`.
 
-[Unreleased]: https://github.com/whiteCcinn/ccinnbucket/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/whiteCcinn/ccinnbucket/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/whiteCcinn/ccinnbucket/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/whiteCcinn/ccinnbucket/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/whiteCcinn/ccinnbucket/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/whiteCcinn/ccinnbucket/compare/v1.0.0...v1.1.0
